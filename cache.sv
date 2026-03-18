@@ -57,7 +57,7 @@ module cache #(
     logic [CacheWays-1:0] wdirty, rdirty;
     logic [CacheWays-1:0] hit;
     logic [9:0] lfsr; // 10-bit LFSR for random replacement
-    typedef enum logic [2:0] {S_IDLE, S_TAG, S_ALLOC, S_WRITE, S_HAND} state_cache_t;
+    typedef enum logic [2:0] {S_IDLE, S_TAG, S_ALLOC, S_WRITE, S_REFILL_WAIT, S_HAND, S_STORE_WAIT} state_cache_t;
     state_cache_t state_cache;
     logic [log_CacheWays-1:0] rempla_way;
     logic [IndexWidth-1:0] index;
@@ -66,7 +66,14 @@ module cache #(
     logic [TagWidth-1:0] tag;
     logic [log_CacheWays-1:0] way;
     logic [log_CacheWays-1:0] hit_way;
+    logic [log_CacheWays-1:0] invalid_way;
+    logic [log_CacheWays-1:0] next_miss_way;
+    logic has_invalid_way;
     logic [BlockWidth-1:0] word;
+    logic [AddrWidth-1:0] req_addr_q;
+    logic req_rw_q;
+    logic [DataWidth-1:0] req_wdata_q;
+    logic [AddrWidth-1:0] access_addr;
 
     //
     // Data memories
@@ -91,6 +98,7 @@ module cache #(
             .NPos(CacheSets)
             ) data_mem_i (
             .clk_i(clk_i),
+            .rst_ni(rst_ni),
             .a_i(index),
             .we_i(we[i][j]),
             .wd_i(wdata[i][j]),
@@ -100,9 +108,11 @@ module cache #(
         // Instantiate single-port RAM memory
         ram #(
             .DataWidth(TagWidth + 2), // Store tags + valid + dirty bits
-            .NPos(CacheSets)
+            .NPos(CacheSets),
+            .EnableReset(1'b1)
         ) tags_mem_i (
             .clk_i(clk_i),
+            .rst_ni(rst_ni),
             .a_i(index),
             .we_i(|we[i]),
             .wd_i({wdirty[i], wvalid[i], wtag[i]}),
@@ -112,11 +122,26 @@ module cache #(
         assign hit[i] = (rtag[i] == tag) ? rvalid[i] : 1'b0;
     end
 
+    // Determine which way hit occurred in (if any)
     always_comb begin
         hit_way = 0;
         for (int i=0; i<CacheWays; ++i) begin
             if (hit[i]) begin
                 hit_way = i;
+            end
+        end
+    end
+
+    // Check for invalid ways for allocation
+    // Only replace if no invalid way is available
+    // otherwise use the first invalid way found
+    always_comb begin
+        has_invalid_way = 1'b0;
+        invalid_way = '0;
+        for (int i=0; i<CacheWays; ++i) begin
+            if (!rvalid[i] && !has_invalid_way) begin
+                has_invalid_way = 1'b1;
+                invalid_way = i;
             end
         end
     end
@@ -134,33 +159,42 @@ module cache #(
             we <= '{default: '{default: 1'b0}};
             wdata <= '{default: '{default: '0}};
             wtag <= '{default: '{default: '0}};
-            wvalid <= '{default: '{default: 1'b0}};
-            wdirty <= '{default: '{default: 1'b0}};
+            wvalid <= '0;
+            wdirty <= '0;
             rempla_way <= 0;
+            req_addr_q <= '0;
+            req_rw_q <= 1'b0;
+            req_wdata_q <= '0;
             mem_addr_o <= '0;
             mem_wdata_o <= '0;
             cpu_rdata_o <= '0;
         end else begin
             case (state_cache)
 
+                // Wait for CPU request and capture it 
+                // in registers to keep stable during multi-cycle operations
                 S_IDLE: begin
                     mem_req_o <= 1'b0;
                     we <= '{default: '{default: 1'b0}};
                     if (cpu_req_i) begin
+                        req_addr_q <= cpu_addr_i;
+                        req_rw_q <= cpu_rw_i;
+                        req_wdata_q <= cpu_wdata_i;
                         state_cache <= S_TAG;
-                        rempla_way <= lfsr[log_CacheWays-1:0];
                     end
                 end
 
+                // Check for hit/miss and handle accordingly
                 S_TAG: begin
                     if (|hit) begin
                         state_cache <= S_HAND;
                         cpu_gnt_o <= 1'b1; // Grant CPU after last word of block is allocated
                         cpu_rdata_o <= rdata[way][word]; // Provide data for read hit
                     end else begin
-                        // If dirty, write back before allocating
                         block_cnt <= 0;
-                        state_cache <= rdirty[rempla_way] ? S_WRITE : S_ALLOC;
+                        rempla_way <= next_miss_way;
+                        // If dirty and no invalid way is available, write back before allocating
+                        state_cache <= (!has_invalid_way && rdirty[next_miss_way]) ? S_WRITE : S_ALLOC;
                     end
                 end
 
@@ -168,46 +202,57 @@ module cache #(
                 S_ALLOC: begin
                     mem_req_o <= 1'b1; // Request memory for allocation
                     mem_rw_o <= 1'b0;  // Read from memory during allocation
-                    // Address for memory access during allocation 
-                    // is based on the block address (cpu tag + index)
-                    // and block offset (block_cnt)
-                    mem_addr_o <= {tag, index, {BlockWidth{1'b0}}} + block_cnt;
-                    
                     we <= '{default: '{default: 1'b0}};
                     if (mem_req_o && mem_gnt_i) begin
                         if (block_cnt == BlockWords - 1) begin
                             block_cnt <= 0;
                             mem_req_o <= 1'b0;
-                            state_cache <= S_HAND;
+                            mem_addr_o <= {tag, index, {BlockWidth{1'b0}}};
+                            state_cache <= S_REFILL_WAIT;
                         end else begin
                             block_cnt <= block_cnt + 1;
+                            // Present the next beat address immediately after the current grant.
+                            mem_addr_o <= {tag, index, {BlockWidth{1'b0}}} + block_cnt + 1;
                         end
                         we[way][block_cnt] <= 1'b1;
                         wdata[way][block_cnt] <= mem_rdata_i;
                         wtag[way] <= tag;
                         wvalid[way] <= 1'b1;
                         wdirty[way] <= 1'b0;
+                    end else begin
+                        // Keep the current beat address stable while waiting for memory.
+                        mem_addr_o <= {tag, index, {BlockWidth{1'b0}}} + block_cnt;
                     end
+                end
+
+                // Wait one cycle so the last refill beat is committed into the data RAM.
+                S_REFILL_WAIT: begin
+                    mem_req_o <= 1'b0;
+                    we <= '{default: '{default: 1'b0}};
+                    state_cache <= S_HAND;
                 end
 
                 // Write back from Cache to Memory
                 S_WRITE: begin
                     mem_req_o <= 1'b1; // Request memory for write-back
                     mem_rw_o <= 1'b1;  // Write to memory during write-back
-                    // Address for memory access during write-back
-                    // is based on the block address (cache way tag + index)
-                    // and block offset (block_cnt)
-                    mem_addr_o <= {rtag[way], index, {BlockWidth{1'b0}}} + block_cnt;
-                    mem_wdata_o <= rdata[way][block_cnt];
-
                     if (mem_req_o && mem_gnt_i) begin
                         if (block_cnt == BlockWords - 1) begin
                             block_cnt <= 0;
                             mem_req_o <= 1'b0;
+                            mem_addr_o <= {rtag[way], index, {BlockWidth{1'b0}}};
+                            mem_wdata_o <= rdata[way][block_cnt];
                             state_cache <= S_ALLOC;
                         end else begin
                             block_cnt <= block_cnt + 1;
+                            // Present the next beat address/data immediately after the current grant.
+                            mem_addr_o <= {rtag[way], index, {BlockWidth{1'b0}}} + block_cnt + 1;
+                            mem_wdata_o <= rdata[way][block_cnt + 1];
                         end
+                    end else begin
+                        // Keep the current beat address/data stable while waiting for memory.
+                        mem_addr_o <= {rtag[way], index, {BlockWidth{1'b0}}} + block_cnt;
+                        mem_wdata_o <= rdata[way][block_cnt];
                     end
                 end
 
@@ -218,16 +263,24 @@ module cache #(
                     cpu_gnt_o <= 1'b1; // Grant CPU after last word of block is allocated
                     cpu_rdata_o <= rdata[way][word]; // Provide data for read hit
                     if (cpu_req_i && cpu_gnt_o) begin
-                        if (cpu_rw_i) begin // Write hit
+                        if (req_rw_q) begin // Write hit
                             we[way][word] <= 1'b1;
-                            wdata[way][word] <= cpu_wdata_i;
+                            wdata[way][word] <= req_wdata_q;
                             wtag[way] <= tag;
                             wvalid[way] <= 1'b1; // Mark as valid after write
                             wdirty[way] <= 1'b1; // Set dirty bit after write
+                            state_cache <= S_STORE_WAIT;
+                        end else begin
+                            state_cache <= S_IDLE;
                         end
-                        state_cache <= S_IDLE;
                         cpu_gnt_o <= 1'b0;
                     end
+                end
+
+                // Wait one cycle so write-hit updates reach the RAMs with a stable index.
+                S_STORE_WAIT: begin
+                    we <= '{default: '{default: 1'b0}};
+                    state_cache <= S_IDLE;
                 end
 
                 default: begin
@@ -240,9 +293,11 @@ module cache #(
 
     // Cache Tag Index Way and Block offset extraction
     always_comb begin
-        index = cpu_addr_i[BlockWidth + IndexWidth - 1: BlockWidth];
-        tag = cpu_addr_i[AddrWidth - 1: BlockWidth + IndexWidth];
-        word = cpu_addr_i[BlockWidth - 1: 0];
+        access_addr = (state_cache == S_IDLE) ? cpu_addr_i : req_addr_q;
+        index = access_addr[BlockWidth + IndexWidth - 1: BlockWidth];
+        tag = access_addr[AddrWidth - 1: BlockWidth + IndexWidth];
+        word = access_addr[BlockWidth - 1: 0];
+        next_miss_way = has_invalid_way ? invalid_way : lfsr[log_CacheWays-1:0];
         way = |hit ? hit_way : rempla_way;
     end
 

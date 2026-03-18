@@ -154,6 +154,7 @@ module slow_mem #(
         .NPos(MemPos)
     ) ram_i (
         .clk_i(clk_i),
+        .rst_ni(rst_ni),
         .a_i(mem_addr_q),
         .we_i(we),
         .wd_i(wdata),

@@ -6,21 +6,21 @@
 // Date: April 2025
 //
 
-module tb_cache;
+module tb_cache #(
+    parameter int AddrWidth = 32,
+    parameter int DataWidth = 32,
+    parameter int CacheSize = 1024,
+    parameter int BlockSize = 64,
+    parameter int CacheWays = 2,
+    parameter int MemSize = 8192,
+    parameter int Latency = 100,
+    parameter int Iterations = 512,
+    parameter int RandomOps = 64
+);
 
     // Configure simulation
     timeunit 10ns;
     timeprecision 10ps;
-
-    // Local parameters for the simulation
-    localparam int AddrWidth = 32;
-    localparam int DataWidth = 32;     // 32-bit words
-    localparam int CacheSize = 1024;   // 1 KiB
-    localparam int BlockSize = 64;     // Cache block (64 bytes)
-    localparam int CacheWays = 2;      // 2-way set associative cache
-    localparam int MemSize = 8192;     // 8 KiB
-    localparam int Latency = 100;      // Slow memory latency
-    localparam int Iterations = 512;   // Number of write/read transactions to make
 
     localparam int WordBytes      = DataWidth >> 3;
     localparam int BlockWords     = BlockSize / WordBytes;
@@ -28,8 +28,8 @@ module tb_cache;
     localparam int CacheSets      = CacheSize / (BlockSize * CacheWays);
     localparam int SetStrideWords = CacheSets * BlockWords;
     localparam int MemBlocks      = MemWords / BlockWords;
+    localparam int TagsPerSetInMemory = MemWords / SetStrideWords;
     localparam int BackToBackOps  = 8;
-    localparam int RandomOps      = 64;
 
     // Signals for the simulation
     logic clk;
@@ -54,6 +54,39 @@ module tb_cache;
     time t0, tf;
     int mem_read_beat_count;
     int mem_write_beat_count;
+
+    initial begin
+        if (DataWidth <= 0 || (DataWidth % 8) != 0) begin
+            $fatal(1, "[TESTBENCH] DataWidth must be a positive multiple of 8, got %0d", DataWidth);
+        end
+        if (BlockSize <= 0 || (BlockSize % WordBytes) != 0) begin
+            $fatal(1, "[TESTBENCH] BlockSize must be a positive multiple of the word size, got %0d", BlockSize);
+        end
+        if (CacheWays <= 0 || (CacheWays & (CacheWays - 1)) != 0) begin
+            $fatal(1, "[TESTBENCH] CacheWays must be a power of 2, got %0d", CacheWays);
+        end
+        if (CacheSize <= 0 || (CacheSize % (BlockSize * CacheWays)) != 0) begin
+            $fatal(1, "[TESTBENCH] CacheSize must be a positive multiple of BlockSize*CacheWays, got %0d", CacheSize);
+        end
+        if (BlockWords <= 0 || (BlockWords & (BlockWords - 1)) != 0) begin
+            $fatal(1, "[TESTBENCH] BlockWords must be a power of 2, got %0d", BlockWords);
+        end
+        if (CacheSets <= 0 || (CacheSets & (CacheSets - 1)) != 0) begin
+            $fatal(1, "[TESTBENCH] CacheSets must be a power of 2, got %0d", CacheSets);
+        end
+        if (MemSize <= 0 || (MemSize % WordBytes) != 0) begin
+            $fatal(1, "[TESTBENCH] MemSize must be a positive multiple of the word size, got %0d", MemSize);
+        end
+        if ((MemWords % BlockWords) != 0) begin
+            $fatal(1, "[TESTBENCH] MemWords must be a multiple of BlockWords");
+        end
+        if (TagsPerSetInMemory < (CacheWays + 2)) begin
+            $fatal(1,
+                "[TESTBENCH] MemSize is too small for the same-set stress tests: need at least %0d tags per set, got %0d",
+                CacheWays + 2, TagsPerSetInMemory
+            );
+        end
+    end
 
     // Instantiate cache
     cache #(
@@ -109,14 +142,9 @@ module tb_cache;
         random_block_base = $urandom_range(0, max_start_block) * BlockWords;
     endfunction
 
-    task automatic get_same_set_addresses(output int a, output int b, output int c, output int d);
-        int set_idx;
-        set_idx = $urandom_range(0, CacheSets - 1);
-        a = set_idx * BlockWords;
-        b = a + SetStrideWords;
-        c = a + 2 * SetStrideWords;
-        d = a + 3 * SetStrideWords;
-    endtask
+    function automatic int same_set_addr(int set_idx, int tag_slot, int word_offset = 0);
+        same_set_addr = set_idx * BlockWords + tag_slot * SetStrideWords + word_offset;
+    endfunction
 
     task automatic check_addr_range(int addr, string origin);
         assert (addr >= 0 && addr < MemWords)
@@ -328,121 +356,126 @@ module tb_cache;
     endtask
 
     task automatic same_set_conflict();
-        int a;
-        int b;
-        int c;
-        int d;
+        int set_idx;
+        int addr_new;
         int reads_before;
         int writes_before;
 
-        get_same_set_addresses(a, b, c, d);
+        set_idx = $urandom_range(0, CacheSets - 1);
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(a, "SAME_SET_CONFLICT");
-        read_req(b, "SAME_SET_CONFLICT");
-        assert_mem_delta(reads_before, writes_before, 2 * BlockWords, 0, "SAME_SET_CONFLICT_FILL");
+        for (int i = 0; i < CacheWays; i++) begin
+            read_req(same_set_addr(set_idx, i), "SAME_SET_CONFLICT");
+        end
+        assert_mem_delta(reads_before, writes_before, CacheWays * BlockWords, 0, "SAME_SET_CONFLICT_FILL");
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(a, "SAME_SET_CONFLICT");
-        read_req(b, "SAME_SET_CONFLICT");
+        for (int i = 0; i < CacheWays; i++) begin
+            read_req(same_set_addr(set_idx, i), "SAME_SET_CONFLICT");
+        end
         assert_mem_delta(reads_before, writes_before, 0, 0, "SAME_SET_CONFLICT_HITS");
 
+        addr_new = same_set_addr(set_idx, CacheWays);
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(c, "SAME_SET_CONFLICT");
+        read_req(addr_new, "SAME_SET_CONFLICT");
         assert_mem_delta(reads_before, writes_before, BlockWords, 0, "SAME_SET_CONFLICT_EVICT");
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(a, "SAME_SET_CONFLICT");
-        read_req(b, "SAME_SET_CONFLICT");
+        for (int i = 0; i < CacheWays; i++) begin
+            read_req(same_set_addr(set_idx, i), "SAME_SET_CONFLICT");
+        end
         assert_mem_delta(reads_before, writes_before, BlockWords, 0, "SAME_SET_CONFLICT_RELOAD_ONE_VICTIM");
     endtask
 
     task automatic clean_eviction_no_writeback();
-        int a;
-        int b;
-        int c;
-        int d;
+        int set_idx;
         int reads_before;
         int writes_before;
 
-        get_same_set_addresses(a, b, c, d);
-        read_req(a, "CLEAN_EVICTION_NO_WRITEBACK");
-        read_req(b, "CLEAN_EVICTION_NO_WRITEBACK");
+        set_idx = $urandom_range(0, CacheSets - 1);
+        for (int i = 0; i < CacheWays; i++) begin
+            read_req(same_set_addr(set_idx, i), "CLEAN_EVICTION_NO_WRITEBACK");
+        end
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(c, "CLEAN_EVICTION_NO_WRITEBACK");
+        read_req(same_set_addr(set_idx, CacheWays), "CLEAN_EVICTION_NO_WRITEBACK");
         assert_mem_delta(reads_before, writes_before, BlockWords, 0, "CLEAN_EVICTION_NO_WRITEBACK");
     endtask
 
     task automatic dirty_eviction_writeback();
-        int a;
-        int b;
-        int c;
-        int d;
+        int set_idx;
+        int modified_addr;
         int reads_before;
         int writes_before;
-        bit a_writtenback;
-        bit b_writtenback;
-        logic [DataWidth-1:0] data_a;
-        logic [DataWidth-1:0] data_b;
+        int writtenback_count;
+        logic [DataWidth-1:0] expected_data [0:CacheWays-1];
 
-        get_same_set_addresses(a, b, c, d);
-        data_a = pattern_for_addr(a) ^ 32'h00A5_00A5;
-        data_b = pattern_for_addr(b + BlockWords - 1) ^ 32'h005A_005A;
+        set_idx = $urandom_range(0, CacheSets - 1);
 
-        write_req(data_a, a);
-        write_req(data_b, b + BlockWords - 1);
+        for (int i = 0; i < CacheWays; i++) begin
+            modified_addr = same_set_addr(set_idx, i, i % BlockWords);
+            expected_data[i] = pattern_for_addr(modified_addr) ^ (32'h00A5_0000 + i);
+            write_req(expected_data[i], modified_addr);
+        end
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        read_req(c, "DIRTY_EVICTION_WRITEBACK");
+        read_req(same_set_addr(set_idx, CacheWays), "DIRTY_EVICTION_WRITEBACK");
         assert_mem_delta(reads_before, writes_before, BlockWords, BlockWords, "DIRTY_EVICTION_WRITEBACK");
 
-        a_writtenback = (mem_i.ram_i.mem[a] == data_a);
-        b_writtenback = (mem_i.ram_i.mem[b + BlockWords - 1] == data_b);
-        assert (a_writtenback ^ b_writtenback)
+        writtenback_count = 0;
+        for (int i = 0; i < CacheWays; i++) begin
+            modified_addr = same_set_addr(set_idx, i, i % BlockWords);
+            if (mem_i.ram_i.mem[modified_addr] == expected_data[i]) begin
+                writtenback_count++;
+            end else begin
+                check_backing_word(
+                    modified_addr,
+                    pattern_for_addr(modified_addr),
+                    "DIRTY_EVICTION_WRITEBACK_STALE_BACKING"
+                );
+            end
+        end
+        assert (writtenback_count == 1)
         else $fatal(1, "[TESTBENCH] DIRTY_EVICTION_WRITEBACK Expected exactly one dirty victim to be written back");
 
-        read_req(a, "DIRTY_EVICTION_WRITEBACK");
-        read_req(b + BlockWords - 1, "DIRTY_EVICTION_WRITEBACK");
+        for (int i = 0; i < CacheWays; i++) begin
+            read_req(same_set_addr(set_idx, i, i % BlockWords), "DIRTY_EVICTION_WRITEBACK");
+        end
     endtask
 
     task automatic dirty_both_ways();
-        int a;
-        int b;
-        int c;
-        int d;
+        int set_idx;
+        int modified_addr;
         int reads_before;
         int writes_before;
-        logic [DataWidth-1:0] data_a;
-        logic [DataWidth-1:0] data_b;
-        logic [DataWidth-1:0] data_c;
-        logic [DataWidth-1:0] data_d;
+        logic [DataWidth-1:0] new_data;
 
-        get_same_set_addresses(a, b, c, d);
-        data_a = pattern_for_addr(a + 1) ^ 32'h1111_0001;
-        data_b = pattern_for_addr(b + 2) ^ 32'h2222_0002;
-        data_c = pattern_for_addr(c + 3) ^ 32'h3333_0003;
-        data_d = pattern_for_addr(d + 4) ^ 32'h4444_0004;
+        set_idx = $urandom_range(0, CacheSets - 1);
 
-        write_req(data_a, a + 1);
-        write_req(data_b, b + 2);
+        for (int i = 0; i < CacheWays; i++) begin
+            modified_addr = same_set_addr(set_idx, i, (i + 1) % BlockWords);
+            new_data = pattern_for_addr(modified_addr) ^ (32'h1111_0000 + i);
+            write_req(new_data, modified_addr);
+        end
 
         reads_before = mem_read_beat_count;
         writes_before = mem_write_beat_count;
-        write_req(data_c, c + 3);
-        write_req(data_d, d + 4);
+        for (int i = 0; i < 2; i++) begin
+            modified_addr = same_set_addr(set_idx, CacheWays + i, (CacheWays + i + 1) % BlockWords);
+            new_data = pattern_for_addr(modified_addr) ^ (32'h3333_0000 + i);
+            write_req(new_data, modified_addr);
+        end
         assert_mem_delta(reads_before, writes_before, 2 * BlockWords, 2 * BlockWords, "DIRTY_BOTH_WAYS");
 
-        read_req(a + 1, "DIRTY_BOTH_WAYS");
-        read_req(b + 2, "DIRTY_BOTH_WAYS");
-        read_req(c + 3, "DIRTY_BOTH_WAYS");
-        read_req(d + 4, "DIRTY_BOTH_WAYS");
+        for (int i = 0; i < CacheWays + 2; i++) begin
+            read_req(same_set_addr(set_idx, i, (i + 1) % BlockWords), "DIRTY_BOTH_WAYS");
+        end
     endtask
 
     task automatic back_to_back_requests();

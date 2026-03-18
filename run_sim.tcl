@@ -1,6 +1,17 @@
-# Validar si la variable no está vacía
-if {$top_simu == ""} {
-    error "No se especificó el nombre del módulo top.!!!!!!!!!!!!!!!!"
+proc get_env_or_default {name default_value} {
+    if {[info exists ::env($name)]} {
+        return $::env($name)
+    }
+    return $default_value
+}
+
+set top_simu [get_env_or_default TOP_SIMU ""]
+set generic_string [get_env_or_default VSIM_GENERICS ""]
+set sim_seed [get_env_or_default VSIM_SEED ""]
+set batch_mode [expr {[get_env_or_default VSIM_BATCH "0"] eq "1"}]
+
+if {$top_simu eq ""} {
+    error "No se especificó el nombre del módulo top."
 } else {
     puts "Simulando el módulo top: $top_simu"
 }
@@ -22,10 +33,36 @@ foreach file $sv_files {
     vlog +sv $file
 }
 
-# Carga el testbench o módulo principal en QuestaSim, habilitando el rastreo de aserciones.
-vsim -assertdebug -voptargs=+acc work.$top_simu
+set sim_cmd [list vsim -assertdebug -voptargs=+acc]
 
-# Ejecuta la simulación por un tiempo específico
-run 1000ns
+if {$sim_seed ne ""} {
+    lappend sim_cmd -sv_seed $sim_seed
+}
 
-restart
+if {$generic_string ne ""} {
+    foreach arg [split $generic_string " "] {
+        if {$arg ne ""} {
+            lappend sim_cmd $arg
+        }
+    }
+}
+
+lappend sim_cmd work.$top_simu
+
+puts "Lanzando: [join $sim_cmd { }]"
+eval $sim_cmd
+
+if {[catch {run -all} run_result]} {
+    puts stderr $run_result
+    if {$batch_mode} {
+        quit -code 1 -f
+    } else {
+        error $run_result
+    }
+}
+
+if {$batch_mode} {
+    quit -f
+} else {
+    restart
+}

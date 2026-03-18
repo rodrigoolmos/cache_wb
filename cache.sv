@@ -14,7 +14,7 @@ module cache #(
         // Associativity (ways)
         parameter int CacheWays = 2,
         // Number of bits needed to select a way
-        localparam int log_CacheWays = $clog2(CacheWays),
+        localparam int WayWidth = (CacheWays > 1) ? $clog2(CacheWays) : 1,
         // Number of cache sets
         localparam int CacheSets = CacheSize / (BlockSize * CacheWays),
         // Index width
@@ -42,9 +42,39 @@ module cache #(
     );
 
     generate
+        if (DataWidth <= 0 || (DataWidth % 8) != 0) begin
+            initial begin
+                $error("DataWidth must be a positive multiple of 8, got %0d", DataWidth);
+                $finish;
+            end
+        end
+        if (BlockSize <= 0 || (BlockSize % (DataWidth >> 3)) != 0) begin
+            initial begin
+                $error("BlockSize must be a positive multiple of the word size, got %0d", BlockSize);
+                $finish;
+            end
+        end
         if (CacheWays <= 0 || (CacheWays & (CacheWays - 1)) != 0) begin
             initial begin
                 $error("CacheWays must be a power of 2, got %0d", CacheWays);
+                $finish;
+            end
+        end
+        if (CacheSize <= 0 || (CacheSize % (BlockSize * CacheWays)) != 0) begin
+            initial begin
+                $error("CacheSize must be a positive multiple of BlockSize*CacheWays, got %0d", CacheSize);
+                $finish;
+            end
+        end
+        if (BlockWords <= 0 || (BlockWords & (BlockWords - 1)) != 0) begin
+            initial begin
+                $error("BlockWords must be a power of 2, got %0d", BlockWords);
+                $finish;
+            end
+        end
+        if (CacheSets <= 0 || (CacheSets & (CacheSets - 1)) != 0) begin
+            initial begin
+                $error("CacheSets must be a power of 2, got %0d", CacheSets);
                 $finish;
             end
         end
@@ -59,15 +89,15 @@ module cache #(
     logic [9:0] lfsr; // 10-bit LFSR for random replacement
     typedef enum logic [2:0] {S_IDLE, S_TAG, S_ALLOC, S_WRITE, S_REFILL_WAIT, S_HAND, S_STORE_WAIT} state_cache_t;
     state_cache_t state_cache;
-    logic [log_CacheWays-1:0] rempla_way;
+    logic [WayWidth-1:0] rempla_way;
     logic [IndexWidth-1:0] index;
     logic [DataWidth-1:0] data;
     logic [$clog2(BlockWords):0] block_cnt;
     logic [TagWidth-1:0] tag;
-    logic [log_CacheWays-1:0] way;
-    logic [log_CacheWays-1:0] hit_way;
-    logic [log_CacheWays-1:0] invalid_way;
-    logic [log_CacheWays-1:0] next_miss_way;
+    logic [WayWidth-1:0] way;
+    logic [WayWidth-1:0] hit_way;
+    logic [WayWidth-1:0] invalid_way;
+    logic [WayWidth-1:0] next_miss_way;
     logic has_invalid_way;
     logic [BlockWidth-1:0] word;
     logic [AddrWidth-1:0] req_addr_q;
@@ -297,7 +327,7 @@ module cache #(
         index = access_addr[BlockWidth + IndexWidth - 1: BlockWidth];
         tag = access_addr[AddrWidth - 1: BlockWidth + IndexWidth];
         word = access_addr[BlockWidth - 1: 0];
-        next_miss_way = has_invalid_way ? invalid_way : lfsr[log_CacheWays-1:0];
+        next_miss_way = has_invalid_way ? invalid_way : ((CacheWays == 1) ? '0 : lfsr[WayWidth-1:0]);
         way = |hit ? hit_way : rempla_way;
     end
 

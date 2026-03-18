@@ -16,7 +16,7 @@ module slow_mem #(
     localparam int MemPos = MemSize / (DataWidth >> 3),
     // Memory access latency
     parameter int Latency = 100,
-    localparam int LatencyWidth = $clog2(Latency)
+    localparam int LatencyWidth = (Latency > 1) ? $clog2(Latency) : 1
 ) (
     // Clock and reset
     input  logic clk_i,
@@ -30,7 +30,7 @@ module slow_mem #(
     output logic [DataWidth-1:0] mem_rdata_o
 );
 
-    // FSM declarations
+	// FSM declarations
     typedef enum logic [1:0] {
         S_IDLE,
         S_TEMP,
@@ -56,6 +56,27 @@ module slow_mem #(
     // I/O ports
     assign mem_gnt_o = mem_gnt_q;
     assign mem_rdata_o = mem_rdata_q;
+
+    generate
+        if (DataWidth <= 0 || (DataWidth % 8) != 0) begin
+            initial begin
+                $error("DataWidth must be a positive multiple of 8, got %0d", DataWidth);
+                $finish;
+            end
+        end
+        if (MemSize <= 0 || (MemSize % (DataWidth >> 3)) != 0) begin
+            initial begin
+                $error("MemSize must be a positive multiple of the word size, got %0d", MemSize);
+                $finish;
+            end
+        end
+        if (Latency <= 0) begin
+            initial begin
+                $error("Latency must be greater than 0, got %0d", Latency);
+                $finish;
+            end
+        end
+    endgenerate
 
     // FSM (state and output equations)
     always_comb begin
